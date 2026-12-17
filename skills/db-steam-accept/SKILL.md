@@ -72,11 +72,19 @@ $UB steam accept-gift --appid <appid>   # or --index I from `steam gifts`; --all
 $UB steam owned --appid <appid>         # must say owned: true
 ```
 
-`accept-gift` triggers the gift block's own **Accept** control on that page
-(and a follow-up "Add to library" confirmation if one appears), so it does
-not depend on the page's internal function names. Steam changes that page
-now and then. If `accept-gift` says it found no gift block or no Accept
-control while `steam gifts` shows `none: false`, read the page
+`accept-gift` sends the request behind the gift's **Accept** control from
+the gifts page and prints Steam's answer for each gift: `ACCEPTED`,
+`REFUSED` with Steam's own reason (it exits 1, and the gift stays
+pending), or `UNCONFIRMED` when the answer could not be read (it exits 1;
+`steam owned` decides). A refusal is final for this account; do not
+retry it. Report the reason, leave the gift pending and the offer open,
+and note it in the game's notes. "Restricted from your country" (success
+83) is a region lock: the game is not sold in the account's country, or
+the copy was bought in a region it cannot be redeemed outside of.
+
+Steam changes the gifts page now and then. If `accept-gift` says it found
+no gift block or no Accept control while `steam gifts` shows `none: false`,
+read the page
 (`$UB steam targets`, then `$UB steam js 'document.body.innerText' --target
 Gifts` while it is open) and accept through the control the page shows,
 with `$UB steam js … --target Gifts`. Record what the page looks like now in

@@ -858,11 +858,17 @@ GIFTS_URL = "https://store.steampowered.com/gifts/"
 
 # Each pending gift is a block on the store's gifts page; read what it says
 # and which controls it has, by their visible labels, so nothing depends on
-# the page's internal function names.
+# the page's internal function names.  One gift matches more than one
+# selector (a .pending_gift wrapper around its #pending_gift_<gid> row), so
+# only the innermost matches count: otherwise one gift is listed, and
+# accepted, twice.
+_BLOCKS_JS = r"""const root = document.querySelector(".pending_gifts") || document.body;
+  const all = [...root.querySelectorAll("[id^=pending_gift], [data-giftid], [data-gift-id], .pending_gift, .gift_row, .giftpopup_gift")];
+  const blocks = all.filter(b => !all.some(o => o !== b && b.contains(o)));"""
+
 _GIFTS_JS = r"""(() => {
-  const root = document.querySelector(".pending_gifts") || document.body;
+  """ + _BLOCKS_JS + r"""
   const none = !!document.querySelector(".no_gifts") && getComputedStyle(document.querySelector(".no_gifts")).display !== "none";
-  const blocks = [...root.querySelectorAll("[id^=pending_gift], [data-giftid], [data-gift-id], .pending_gift, .gift_row, .giftpopup_gift")];
   const gifts = blocks.map((b, i) => {
     const ids = (b.id || "") + " " + JSON.stringify(b.dataset);
     const apps = [...b.querySelectorAll("a[href*='/app/']")].map(a => (a.href.match(/\/app\/(\d+)/) || [])[1]).filter(Boolean);
@@ -876,8 +882,7 @@ _GIFTS_JS = r"""(() => {
 })()"""
 
 _ACCEPT_JS = r"""((index, label) => {
-  const root = document.querySelector(".pending_gifts") || document.body;
-  const blocks = [...root.querySelectorAll("[id^=pending_gift], [data-giftid], [data-gift-id], .pending_gift, .gift_row, .giftpopup_gift")];
+  """ + _BLOCKS_JS + r"""
   const b = blocks[index];
   if (!b) return "no gift block " + index;
   const c = [...b.querySelectorAll("a, button, [role=button], .btn_green_steamui")]
@@ -886,6 +891,36 @@ _ACCEPT_JS = r"""((index, label) => {
   c.click();
   return "clicked";
 })"""
+
+# Accepting a gift is a POST to /gifts/<gid>/unpack, the request behind the
+# page's Accept control.  Sent from the page itself, it answers JSON such as
+# {"success":83,"error":"This item cannot be added to your library because
+# it is restricted from your country.","accepted":false} (seen 2026-12-17).
+# The page's own handler shows nothing for a refusal, and its request got an
+# HTML page back that night, so a click alone cannot tell accepted from
+# refused.
+_UNPACK_JS = r"""(async (gid) => {
+  const sid = typeof g_sessionID !== "undefined" ? g_sessionID : (document.cookie.match(/(?:^|; )sessionid=([^;]+)/) || [])[1];
+  if (!sid) return {error: "no session id on the gifts page"};
+  const r = await fetch("https://store.steampowered.com//gifts/" + gid + "/unpack", {
+    method: "POST", credentials: "include",
+    headers: {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest"},
+    body: "sessionid=" + encodeURIComponent(sid) + "&bPrivately=0"});
+  const t = await r.text();
+  try { return {status: r.status, reply: JSON.parse(t)}; }
+  catch (e) { return {status: r.status, text: t.replace(/\s+/g, " ").slice(0, 200)}; }
+})"""
+
+
+def _unpack_result(r):
+    """Steam's answer to an unpack, as {accepted, success, error}: accepted is
+    True or False when Steam said so, None when the answer was not JSON."""
+    rep = r.get("reply") if isinstance(r, dict) else None
+    if not isinstance(rep, dict):
+        why = (r or {}).get("error") or f"HTTP {(r or {}).get('status')}, not JSON: {(r or {}).get('text')}"
+        return {"accepted": None, "success": None, "error": why}
+    ok = rep.get("success") == 1 and rep.get("accepted") is not False
+    return {"accepted": ok, "success": rep.get("success"), "error": None if ok else rep.get("error")}
 
 
 def _settled_gifts(vm, t, wait_s=120):
@@ -940,19 +975,25 @@ def accept_gift(vm, index=None, appid=None):
             die(f"no pending gift matches; pending: {json.dumps(g['gifts'], indent=2)}")
         out = []
         for x in pick:
-            r = evaluate(vm, f"{_ACCEPT_JS}({x['index']}, 'accept')", target=t)
-            if r != "clicked":
-                die(f"could not accept gift {x['index']}: {r}. The page changed; read it with "
-                    f"`steam js 'document.body.innerText' --target Gifts` after `steam gifts`")
-            time.sleep(3)
-            # a confirmation step (e.g. "Add to my library") if the page asks for one
-            for label in ("add to", "accept", "ok", "continue"):
-                try:
-                    evaluate(vm, f"""(() => {{ const c = [...document.querySelectorAll(".newmodal a, .newmodal button, .modal_frame button, .btn_green_steamui")]
-                        .find(e => (e.innerText||"").trim().toLowerCase().startsWith({json.dumps(label)})); if (c) {{ c.click(); return 1; }} return 0; }})()""", target=t)
-                except Fail:
-                    pass
-            out.append(x)
+            if x["id"]:
+                res = _unpack_result(evaluate(vm, f"{_UNPACK_JS}({json.dumps(x['id'])})", target=t))
+            else:
+                # no gift id on the block (the page changed): its own control,
+                # whose outcome only `steam owned` can tell
+                r = evaluate(vm, f"{_ACCEPT_JS}({x['index']}, 'accept')", target=t)
+                if r != "clicked":
+                    die(f"could not accept gift {x['index']}: {r}. The page changed; read it with "
+                        f"`steam js 'document.body.innerText' --target Gifts` after `steam gifts`")
+                time.sleep(3)
+                # a confirmation step (e.g. "Add to my library") if the page asks for one
+                for label in ("add to", "accept", "ok", "continue"):
+                    try:
+                        evaluate(vm, f"""(() => {{ const c = [...document.querySelectorAll(".newmodal a, .newmodal button, .modal_frame button, .btn_green_steamui")]
+                            .find(e => (e.innerText||"").trim().toLowerCase().startsWith({json.dumps(label)})); if (c) {{ c.click(); return 1; }} return 0; }})()""", target=t)
+                    except Fail:
+                        pass
+                res = {"accepted": None, "success": None, "error": "no gift id on the page: clicked its Accept control"}
+            out.append({k: x[k] for k in ("index", "id", "apps")} | res)
         time.sleep(5)
         return out
     finally:
@@ -1123,7 +1164,17 @@ def main(vm, rest):
         a = p.parse_args(args)
         done = accept_gift(vm, a.index, a.appid)
         print(json.dumps(done, indent=2, ensure_ascii=False))
-        print(f"ACCEPTED {len(done)} gift(s); confirm with `steam owned --appid N`")
+        ok = [x for x in done if x["accepted"] is True]
+        refused = [x for x in done if x["accepted"] is False]
+        unsure = [x for x in done if x["accepted"] is None]
+        if ok:
+            print(f"ACCEPTED {len(ok)} gift(s); confirm with `steam owned --appid N`")
+        for x in refused:
+            print(f"REFUSED gift {x['id']} (apps {', '.join(x['apps'])}): Steam says {x['error']} "
+                  f"(success {x['success']}); the gift is still pending")
+        for x in unsure:
+            print(f"UNCONFIRMED gift {x['id'] or x['index']}: {x['error']}; `steam owned --appid N` decides")
+        return 1 if refused or unsure else 0
     elif sub == "console":
         print(console(vm, " ".join(args)))
     elif sub == "targets":
